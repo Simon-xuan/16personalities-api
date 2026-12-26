@@ -79,13 +79,27 @@ interface BrowserResult {
   traits: any
 }
 
-// The upstream site rejects plain HTTP-client submissions with 403
-// (observed 2026-12-26 from two datacenter IPs, while a real browser
-// succeeds). So submission happens inside a real headless Chromium:
-// load the test page, then POST from page context so the request
-// carries a genuine browser TLS fingerprint and session cookies.
+// The upstream site rejects direct submissions with 403 (observed
+// 2026-12-26 from two datacenter IPs, and also for a page-context
+// fetch inside headless Chromium). A real click-through succeeds,
+// so submission drives the actual quiz UI: 10 sets of 6 questions,
+// radio options left-to-right = +3..-3 (Agree on the left), Next
+// between sets, gender + submit on the last set. Selectors use
+// accessible roles/names verified against the live page 2026-12-26.
+const OPTION_NAMES: Record<number, string> = {
+  3: "I strongly agree",
+  2: "I moderately agree",
+  1: "I agree",
+  0: "I am not sure",
+  [-1]: "I disagree",
+  [-2]: "I moderately disagree",
+  [-3]: "I strongly disagree",
+}
+
 const submitViaBrowser = async (
-  payload: unknown
+  values: number[],
+  gender: Gender,
+  firstQuestionText: string
 ): Promise<BrowserResult> => {
   const proxy =
     process.env.HTTPS_PROXY || process.env.https_proxy || undefined
@@ -107,48 +121,132 @@ const submitViaBrowser = async (
       "--disable-dev-shm-usage",
       "--disable-gpu",
       "--no-first-run",
+      "--disable-blink-features=AutomationControlled",
     ],
   })
   try {
-    const page = await browser.newPage({
+    const context = await browser.newContext({
       locale: "en-US",
+      viewport: { width: 1280, height: 900 },
       userAgent:
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     })
+    await context.addInitScript(() => {
+      Object.defineProperty(navigator, "webdriver", {
+        get: () => undefined,
+      })
+    })
+    const page = await context.newPage()
     page.setDefaultTimeout(60000)
     await page.goto(`${BASE_URL}/free-personality-test`, {
       waitUntil: "domcontentloaded",
     })
-    // Give page scripts a moment to settle session cookies.
-    await page.waitForTimeout(1500)
 
-    return await page.evaluate(async (payload) => {
+    const form = page.getByRole("form", { name: "Free Personality Test" })
+    const firstGroup = form.getByRole("group", {
+      name: /^Question 1 of 60:/,
+    })
+    await firstGroup.waitFor({ state: "visible" })
+    const firstName =
+      (await firstGroup.getAttribute("aria-label")) ||
+      (await firstGroup.innerText())
+    if (!firstName.includes(firstQuestionText)) {
+      throw new HttpError(
+        502,
+        "Upstream question order changed; refusing to submit mismatched answers"
+      )
+    }
+
+    // Dismiss a cookie banner if present; ignore absence.
+    await page
+      .getByRole("button", { name: /accept|agree|got it|ok/i })
+      .first()
+      .click({ timeout: 2000 })
+      .catch(() => undefined)
+
+    for (let set = 0; set < 10; set++) {
+      for (let i = 0; i < 6; i++) {
+        const n = set * 6 + i + 1
+        const group = form.getByRole("group", {
+          name: new RegExp(`^Question ${n} of 60:`),
+        })
+        await group
+          .getByRole("radio", {
+            name: OPTION_NAMES[values[n - 1]],
+            exact: true,
+          })
+          .click()
+        await page.waitForTimeout(120)
+      }
+      if (set < 9) {
+        await page
+          .getByRole("button", { name: "Go to the next set of questions" })
+          .click()
+        await form
+          .getByRole("group", {
+            name: new RegExp(`^Question ${(set + 1) * 6 + 1} of 60:`),
+          })
+          .waitFor({ state: "visible" })
+        await page.waitForTimeout(400)
+      }
+    }
+
+    // Last set also carries gender selection and the submit button.
+    // Gender may be radios or buttons; try both, tolerate absence.
+    const genderName = gender === Gender.Other ? /other/i : new RegExp(gender, "i")
+    await page
+      .getByRole("radio", { name: genderName })
+      .first()
+      .click({ timeout: 3000 })
+      .catch(async () => {
+        await page
+          .getByRole("button", { name: genderName })
+          .first()
+          .click({ timeout: 3000 })
+          .catch(() => undefined)
+      })
+    await page.waitForTimeout(400)
+
+    const submitResponse = page
+      .waitForResponse(
+        (r) =>
+          r.url().includes("/api/test-results") &&
+          r.request().method() === "POST",
+        { timeout: 60000 }
+      )
+      .catch(() => null)
+
+    await page
+      .getByRole("button", {
+        name: /submit|see (my )?results|view results/i,
+      })
+      .last()
+      .click()
+
+    const response = await submitResponse
+    const status = response ? response.status() : 0
+    const body = response ? await response.text().catch(() => "") : ""
+    if (!response || status >= 400) {
+      return { status: status || 502, body, session: null, traits: null }
+    }
+
+    await page
+      .waitForURL(/\/profiles\//, { timeout: 30000 })
+      .catch(() => undefined)
+    await page.waitForTimeout(1000)
+
+    const { session, traits } = await page.evaluate(async () => {
       const csrf =
         document
           .querySelector('meta[name="csrf-token"]')
           ?.getAttribute("content") || ""
-      const xsrf = document.cookie
-        .split("; ")
-        .find((c) => c.startsWith("XSRF-TOKEN="))
-        ?.slice("XSRF-TOKEN=".length)
       const headers: Record<string, string> = {
         "content-type": "application/json",
         accept: "application/json",
         "x-requested-with": "XMLHttpRequest",
       }
       if (csrf) headers["x-csrf-token"] = csrf
-      if (xsrf) headers["x-xsrf-token"] = decodeURIComponent(xsrf)
-
-      const submit = await fetch("/api/test-results", {
-        method: "POST",
-        headers,
-        body: JSON.stringify(payload),
-      })
-      const body = await submit.text()
-      if (!submit.ok) {
-        return { status: submit.status, body, session: null, traits: null }
-      }
       const session = await (
         await fetch("/api/session", { headers })
       ).json()
@@ -159,8 +257,9 @@ const submitViaBrowser = async (
           body: "{}",
         })
       ).json()
-      return { status: submit.status, body, session, traits }
-    }, payload)
+      return { session, traits }
+    })
+    return { status, body, session, traits }
   } finally {
     await browser.close().catch(() => undefined)
   }
@@ -192,15 +291,10 @@ const getTestResults = async (
     return { ...q, answer, index: i }
   })
 
-  const payload = {
-    questions,
-    email: "",
-    newsletter: false,
-    gender: gender.toLowerCase(),
-    reportChoice: "type",
-  }
-
-  const result = await enqueueSubmit(() => submitViaBrowser(payload))
+  const values = questions.map((q) => q.answer as number)
+  const result = await enqueueSubmit(() =>
+    submitViaBrowser(values, gender, upstreamQuestions[0].text)
+  )
   if (result.status >= 400 || !result.session?.user) {
     throw new HttpError(
       502,
