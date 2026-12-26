@@ -305,6 +305,38 @@ const getTestResults = async (
   const user = result.session.user
   const traitsData = result.traits as TraitsResponse | null
 
+  // scores are signed offsets; displayed pct = 50 + |score| / 2,
+  // verified 2026-12-26 against the official result page for a
+  // fixed answer set (scores 23,28,23,29,16 -> 62,64,62,65,58).
+  const dims = [
+    ["energy", "Extraverted", "Introverted"],
+    ["mind", "Intuitive", "Observant"],
+    ["nature", "Thinking", "Feeling"],
+    ["tactics", "Judging", "Prospecting"],
+    ["identity", "Assertive", "Turbulent"],
+  ] as const
+  const percentages =
+    Array.isArray(user.scores) && user.scores.length === 5
+      ? Object.fromEntries(
+          dims.map(([key, positive, negative], i) => {
+            const score = user.scores[i] as number
+            return [
+              key,
+              {
+                trait: score >= 0 ? positive : negative,
+                pct: Math.round(50 + Math.abs(score) / 2),
+              },
+            ]
+          })
+        )
+      : undefined
+  const variantLetter =
+    user.variant === "turbulent"
+      ? "T"
+      : user.variant === "assertive"
+        ? "A"
+        : ""
+
   return {
     avatarAlt: user.avatarAlt ?? user.localized?.avatarAlt ?? "",
     avatarSrc: user.avatar ?? "",
@@ -317,6 +349,12 @@ const getTestResults = async (
     role: user.role ?? "",
     strategy: user.strategy ?? "",
     scores: user.scores ?? undefined,
+    type: user.personality
+      ? variantLetter
+        ? `${user.personality}-${variantLetter}`
+        : user.personality
+      : undefined,
+    percentages: percentages as TestResult["percentages"],
   }
 }
 

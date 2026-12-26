@@ -33,6 +33,14 @@ export interface TestResult {
   traits: Trait[]
   profileUrl: string
   scores?: number[]
+  type?: string
+  percentages?: {
+    energy: { trait: string; pct: number }
+    mind: { trait: string; pct: number }
+    nature: { trait: string; pct: number }
+    tactics: { trait: string; pct: number }
+    identity: { trait: string; pct: number }
+  }
 }
 
 export interface Trait {
