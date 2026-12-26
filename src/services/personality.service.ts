@@ -77,6 +77,7 @@ interface BrowserResult {
   body: string
   session: any
   traits: any
+  finalUrl: string
 }
 
 // The upstream site rejects direct submissions with 403 (observed
@@ -249,7 +250,7 @@ const submitViaBrowser = async (
     const status = response ? response.status() : 0
     const body = response ? await response.text().catch(() => "") : ""
     if (!response || status >= 400) {
-      return { status: status || 502, body, session: null, traits: null }
+      return { status: status || 502, body, session: null, traits: null, finalUrl: page.url() }
     }
 
     await page
@@ -280,7 +281,7 @@ const submitViaBrowser = async (
       ).json()
       return { session, traits }
     })
-    return { status, body, session, traits }
+    return { status, body, session, traits, finalUrl: page.url() }
   } finally {
     await context.close().catch(() => undefined)
     // Keep Chromium warm for back-to-back submissions; close after
@@ -292,6 +293,11 @@ const submitViaBrowser = async (
     }, 5 * 60 * 1000)
     idleTimer.unref?.()
   }
+}
+
+const extractProfileUrl = (body: string): string => {
+  const match = body.match(/\/profiles\/[a-z]{4}-[at]\/o\/[a-z0-9]+/i)
+  return match ? `${BASE_URL}${match[0]}` : ""
 }
 
 const getTestResults = async (
@@ -381,7 +387,13 @@ const getTestResults = async (
     personality: user.personality ?? "",
     variant: user.variant ?? "",
     niceName: user.localized?.niceType ?? "",
-    profileUrl: user.localized?.profileUrl ?? user.profileUrl ?? "",
+    profileUrl:
+      user.localized?.profileUrl ||
+      user.profileUrl ||
+      user.publicUrl ||
+      (result.finalUrl.includes("/profiles/") ? result.finalUrl : "") ||
+      extractProfileUrl(result.body) ||
+      "",
     traits: traitsData?.traits ?? [],
     role: user.role ?? "",
     strategy: user.strategy ?? "",
