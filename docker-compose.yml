@@ -16,7 +16,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp
-    shm_size: 256mb
+    shm_size: 128mb
+    mem_limit: 1g
     cap_drop:
       - ALL
     security_opt:

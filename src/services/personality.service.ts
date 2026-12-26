@@ -123,6 +123,10 @@ const getBrowser = async (): Promise<Browser> => {
       "--disable-gpu",
       "--no-first-run",
       "--disable-blink-features=AutomationControlled",
+      "--disable-extensions",
+      "--disable-software-rasterizer",
+      "--renderer-process-limit=1",
+      "--js-flags=--max-old-space-size=128",
     ],
   })
   sharedBrowser.on("disconnected", () => {
@@ -140,7 +144,7 @@ const submitViaBrowser = async (
   const browser = await getBrowser()
   const context = await browser.newContext({
     locale: "en-US",
-    viewport: { width: 1280, height: 900 },
+    viewport: { width: 900, height: 700 },
     userAgent:
       "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -285,12 +289,12 @@ const submitViaBrowser = async (
   } finally {
     await context.close().catch(() => undefined)
     // Keep Chromium warm for back-to-back submissions; close after
-    // 5 idle minutes to return memory on the small box.
+    // 2 idle minutes to return memory on the small box.
     if (idleTimer) clearTimeout(idleTimer)
     idleTimer = setTimeout(() => {
       sharedBrowser?.close().catch(() => undefined)
       sharedBrowser = null
-    }, 5 * 60 * 1000)
+    }, 2 * 60 * 1000)
     idleTimer.unref?.()
   }
 }
@@ -346,12 +350,12 @@ const getTestResults = async (
   // Direction comes from the personality letters + variant; scores
   // are unsigned offsets (all positive in the verified sample even
   // though the letters mix both sides).
-  const letterTraits: Record<string, [string, string]> = {
-    energy: ["Extraverted", "Introverted"],
-    mind: ["Intuitive", "Observant"],
-    nature: ["Thinking", "Feeling"],
-    tactics: ["Judging", "Prospecting"],
-    identity: ["Assertive", "Turbulent"],
+  const letterTraits: Record<string, Record<string, string>> = {
+    energy: { E: "Extraverted", I: "Introverted" },
+    mind: { N: "Intuitive", S: "Observant" },
+    nature: { T: "Thinking", F: "Feeling" },
+    tactics: { J: "Judging", P: "Prospecting" },
+    identity: { A: "Assertive", T: "Turbulent" },
   }
   const letters = `${user.personality ?? ""}${
     user.variant === "turbulent" ? "T" : user.variant === "assertive" ? "A" : ""
@@ -366,9 +370,9 @@ const getTestResults = async (
   const percentages =
     Array.isArray(user.scores) && user.scores.length === 5
       ? Object.fromEntries(
-          Object.entries(letterTraits).map(([key, [a, b]], i) => {
+          Object.entries(letterTraits).map(([key, byLetter], i) => {
             const score = Math.abs(user.scores[i] as number)
-            const trait = a.startsWith(letterFor[key]) ? a : b
+            const trait = byLetter[letterFor[key]] ?? ""
             return [key, { trait, pct: Math.round(50 + score / 2) }]
           })
         )
