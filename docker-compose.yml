@@ -1,0 +1,19 @@
+services:
+  api:
+    build: .
+    container_name: 16personalities-api
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 5000
+      # CORS_ORIGIN: https://your-frontend.example
+    ports:
+      # Loopback only: do not expose this service to the public internet.
+      # It has no authentication and proxies 16personalities.com.
+      - "127.0.0.1:5000:5000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
