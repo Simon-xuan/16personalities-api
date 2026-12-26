@@ -1,5 +1,7 @@
 # 16personalities-api
 
+**本项目由Muse AI辅助开发。**
+
 非官方 16Personalities API，自部署版。fork 自 [SwapnilSoni1999/16personalities-api](https://github.com/SwapnilSoni1999/16personalities-api)（MIT），与 16Personalities 无关联。
 
 官网对直接 HTTP 请求返回 403，所以提交走容器内无头 Chromium 逐题点击官网测试页完成。2026-12-26 已用固定答案验证：API 结果与官网一致（INTP-T，五维 62/64/62/65/58）。
