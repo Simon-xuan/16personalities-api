@@ -10,7 +10,7 @@ import {
 import { replaceMap } from "../utils/replaceMap"
 import { createSession } from "../utils/session"
 import { HttpError } from "../utils/httpError"
-import { chromium } from "playwright-core"
+import { chromium, Browser } from "playwright-core"
 
 interface UpstreamQuestion {
   key: string
@@ -96,14 +96,14 @@ const OPTION_NAMES: Record<number, string> = {
   [-3]: "I strongly disagree",
 }
 
-const submitViaBrowser = async (
-  values: number[],
-  gender: Gender,
-  firstQuestionText: string
-): Promise<BrowserResult> => {
+let sharedBrowser: Browser | null = null
+let idleTimer: NodeJS.Timeout | null = null
+
+const getBrowser = async (): Promise<Browser> => {
+  if (sharedBrowser?.isConnected()) return sharedBrowser
   const proxy =
     process.env.HTTPS_PROXY || process.env.https_proxy || undefined
-  const browser = await chromium.launch({
+  sharedBrowser = await chromium.launch({
     executablePath:
       process.env.CHROMIUM_PATH || "/usr/bin/chromium-browser",
     headless: true,
@@ -124,18 +124,38 @@ const submitViaBrowser = async (
       "--disable-blink-features=AutomationControlled",
     ],
   })
+  sharedBrowser.on("disconnected", () => {
+    sharedBrowser = null
+  })
+  return sharedBrowser
+}
+
+const submitViaBrowser = async (
+  values: number[],
+  gender: Gender,
+  firstQuestionText: string
+): Promise<BrowserResult> => {
+  if (idleTimer) clearTimeout(idleTimer)
+  const browser = await getBrowser()
+  const context = await browser.newContext({
+    locale: "en-US",
+    viewport: { width: 1280, height: 900 },
+    userAgent:
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  })
   try {
-    const context = await browser.newContext({
-      locale: "en-US",
-      viewport: { width: 1280, height: 900 },
-      userAgent:
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
-        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    })
     await context.addInitScript(() => {
       Object.defineProperty(navigator, "webdriver", {
         get: () => undefined,
       })
+    })
+    await context.route("**/*", (route) => {
+      const type = route.request().resourceType()
+      if (type === "image" || type === "font" || type === "media") {
+        return route.abort()
+      }
+      return route.continue()
     })
     const page = await context.newPage()
     page.setDefaultTimeout(60000)
@@ -159,11 +179,12 @@ const submitViaBrowser = async (
     }
 
     // Dismiss a cookie banner if present; ignore absence.
-    await page
+    const banner = page
       .getByRole("button", { name: /accept|agree|got it|ok/i })
       .first()
-      .click({ timeout: 2000 })
-      .catch(() => undefined)
+    if (await banner.count()) {
+      await banner.click({ timeout: 1000 }).catch(() => undefined)
+    }
 
     for (let set = 0; set < 10; set++) {
       for (let i = 0; i < 6; i++) {
@@ -177,7 +198,7 @@ const submitViaBrowser = async (
             exact: true,
           })
           .click()
-        await page.waitForTimeout(120)
+        await page.waitForTimeout(25)
       }
       if (set < 9) {
         await page
@@ -188,25 +209,25 @@ const submitViaBrowser = async (
             name: new RegExp(`^Question ${(set + 1) * 6 + 1} of 60:`),
           })
           .waitFor({ state: "visible" })
-        await page.waitForTimeout(400)
+        await page.waitForTimeout(80)
       }
     }
 
     // Last set also carries gender selection and the submit button.
     // Gender may be radios or buttons; try both, tolerate absence.
     const genderName = gender === Gender.Other ? /other/i : new RegExp(gender, "i")
-    await page
-      .getByRole("radio", { name: genderName })
-      .first()
-      .click({ timeout: 3000 })
-      .catch(async () => {
-        await page
-          .getByRole("button", { name: genderName })
-          .first()
-          .click({ timeout: 3000 })
-          .catch(() => undefined)
-      })
-    await page.waitForTimeout(400)
+    const genderRadio = page.getByRole("radio", { name: genderName }).first()
+    if (await genderRadio.count()) {
+      await genderRadio.click({ timeout: 3000 }).catch(() => undefined)
+    } else {
+      const genderButton = page
+        .getByRole("button", { name: genderName })
+        .first()
+      if (await genderButton.count()) {
+        await genderButton.click({ timeout: 3000 }).catch(() => undefined)
+      }
+    }
+    await page.waitForTimeout(100)
 
     const submitResponse = page
       .waitForResponse(
@@ -234,7 +255,7 @@ const submitViaBrowser = async (
     await page
       .waitForURL(/\/profiles\//, { timeout: 30000 })
       .catch(() => undefined)
-    await page.waitForTimeout(1000)
+    await page.waitForTimeout(200)
 
     const { session, traits } = await page.evaluate(async () => {
       const csrf =
@@ -261,7 +282,15 @@ const submitViaBrowser = async (
     })
     return { status, body, session, traits }
   } finally {
-    await browser.close().catch(() => undefined)
+    await context.close().catch(() => undefined)
+    // Keep Chromium warm for back-to-back submissions; close after
+    // 5 idle minutes to return memory on the small box.
+    if (idleTimer) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => {
+      sharedBrowser?.close().catch(() => undefined)
+      sharedBrowser = null
+    }, 5 * 60 * 1000)
+    idleTimer.unref?.()
   }
 }
 
