@@ -308,25 +308,33 @@ const getTestResults = async (
   // scores are signed offsets; displayed pct = 50 + |score| / 2,
   // verified 2026-12-26 against the official result page for a
   // fixed answer set (scores 23,28,23,29,16 -> 62,64,62,65,58).
-  const dims = [
-    ["energy", "Extraverted", "Introverted"],
-    ["mind", "Intuitive", "Observant"],
-    ["nature", "Thinking", "Feeling"],
-    ["tactics", "Judging", "Prospecting"],
-    ["identity", "Assertive", "Turbulent"],
-  ] as const
+  // Direction comes from the personality letters + variant; scores
+  // are unsigned offsets (all positive in the verified sample even
+  // though the letters mix both sides).
+  const letterTraits: Record<string, [string, string]> = {
+    energy: ["Extraverted", "Introverted"],
+    mind: ["Intuitive", "Observant"],
+    nature: ["Thinking", "Feeling"],
+    tactics: ["Judging", "Prospecting"],
+    identity: ["Assertive", "Turbulent"],
+  }
+  const letters = `${user.personality ?? ""}${
+    user.variant === "turbulent" ? "T" : user.variant === "assertive" ? "A" : ""
+  }`
+  const letterFor: Record<string, string> = {
+    energy: letters[0] ?? "",
+    mind: letters[1] ?? "",
+    nature: letters[2] ?? "",
+    tactics: letters[3] ?? "",
+    identity: letters[4] ?? "",
+  }
   const percentages =
     Array.isArray(user.scores) && user.scores.length === 5
       ? Object.fromEntries(
-          dims.map(([key, positive, negative], i) => {
-            const score = user.scores[i] as number
-            return [
-              key,
-              {
-                trait: score >= 0 ? positive : negative,
-                pct: Math.round(50 + Math.abs(score) / 2),
-              },
-            ]
+          Object.entries(letterTraits).map(([key, [a, b]], i) => {
+            const score = Math.abs(user.scores[i] as number)
+            const trait = a.startsWith(letterFor[key]) ? a : b
+            return [key, { trait, pct: Math.round(50 + score / 2) }]
           })
         )
       : undefined
