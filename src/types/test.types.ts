@@ -32,6 +32,7 @@ export interface TestResult {
   avatarSrcStatic: string
   traits: Trait[]
   profileUrl: string
+  scores?: number[]
 }
 
 export interface Trait {

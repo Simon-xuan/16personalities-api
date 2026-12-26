@@ -3,14 +3,14 @@ import {
   Gender,
   Question,
   QuestionOption,
-  SessionData,
   Submission,
   TestResult,
   TraitsResponse,
 } from "../types"
 import { replaceMap } from "../utils/replaceMap"
-import { createSession, SessionClient } from "../utils/session"
+import { createSession } from "../utils/session"
 import { HttpError } from "../utils/httpError"
+import { chromium } from "playwright-core"
 
 interface UpstreamQuestion {
   key: string
@@ -41,21 +41,6 @@ const parseQuestionsPage = (
   return { questions, csrfToken }
 }
 
-const getSession = async (session: SessionClient): Promise<SessionData> => {
-  const res = await session.get(routes["api.session"])
-
-  return res.data
-}
-
-const getTraits = async (
-  session: SessionClient,
-  headers: Record<string, string>
-): Promise<TraitsResponse> => {
-  const res = await session.post(routes["api.profile.traits"], {}, headers)
-
-  return res.data
-}
-
 const getPersonalityTest = async (): Promise<Array<Question>> => {
   const session = createSession()
   const res = await session.get(`${BASE_URL}/free-personality-test`)
@@ -78,21 +63,108 @@ const getPersonalityTest = async (): Promise<Array<Question>> => {
   }))
 }
 
+// Submissions run one at a time: a headless Chromium is the heaviest
+// thing this service does, and the target box is small.
+let submitQueue: Promise<unknown> = Promise.resolve()
+const enqueueSubmit = <T>(fn: () => Promise<T>): Promise<T> => {
+  const run = submitQueue.then(fn, fn)
+  submitQueue = run.catch(() => undefined)
+  return run
+}
+
+interface BrowserResult {
+  status: number
+  body: string
+  session: any
+  traits: any
+}
+
+// The upstream site rejects plain HTTP-client submissions with 403
+// (observed 2026-12-26 from two datacenter IPs, while a real browser
+// succeeds). So submission happens inside a real headless Chromium:
+// load the test page, then POST from page context so the request
+// carries a genuine browser TLS fingerprint and session cookies.
+const submitViaBrowser = async (
+  payload: unknown
+): Promise<BrowserResult> => {
+  const proxy =
+    process.env.HTTPS_PROXY || process.env.https_proxy || undefined
+  const browser = await chromium.launch({
+    executablePath:
+      process.env.CHROMIUM_PATH || "/usr/bin/chromium-browser",
+    headless: true,
+    proxy: proxy ? { server: proxy } : undefined,
+    args: [
+      "--no-sandbox",
+      "--disable-dev-shm-usage",
+      "--disable-gpu",
+      "--no-first-run",
+    ],
+  })
+  try {
+    const page = await browser.newPage({
+      locale: "en-US",
+      userAgent:
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    })
+    page.setDefaultTimeout(60000)
+    await page.goto(`${BASE_URL}/free-personality-test`, {
+      waitUntil: "domcontentloaded",
+    })
+    // Give page scripts a moment to settle session cookies.
+    await page.waitForTimeout(1500)
+
+    return await page.evaluate(async (payload) => {
+      const csrf =
+        document
+          .querySelector('meta[name="csrf-token"]')
+          ?.getAttribute("content") || ""
+      const xsrf = document.cookie
+        .split("; ")
+        .find((c) => c.startsWith("XSRF-TOKEN="))
+        ?.slice("XSRF-TOKEN=".length)
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        accept: "application/json",
+        "x-requested-with": "XMLHttpRequest",
+      }
+      if (csrf) headers["x-csrf-token"] = csrf
+      if (xsrf) headers["x-xsrf-token"] = decodeURIComponent(xsrf)
+
+      const submit = await fetch("/api/test-results", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+      })
+      const body = await submit.text()
+      if (!submit.ok) {
+        return { status: submit.status, body, session: null, traits: null }
+      }
+      const session = await (
+        await fetch("/api/session", { headers })
+      ).json()
+      const traits = await (
+        await fetch("/api/profile/traits", {
+          method: "POST",
+          headers,
+          body: "{}",
+        })
+      ).json()
+      return { status: submit.status, body, session, traits }
+    }, payload)
+  } finally {
+    await browser.close().catch(() => undefined)
+  }
+}
+
 const getTestResults = async (
   submissionData: Submission[],
   gender: Gender
 ): Promise<TestResult> => {
-  // One isolated upstream session per submission: no shared cookie jar.
   const session = createSession()
-
-  // The current upstream flow (observed 2026-12-26) requires loading the
-  // test page first for session cookies + CSRF token, then POSTing the
-  // full question objects to /api/test-results. The old POST
-  // /test-results endpoint now returns 405.
   const page = await session.get(`${BASE_URL}/free-personality-test`)
-  const { questions: upstreamQuestions, csrfToken } = parseQuestionsPage(
-    page.data
-  )
+  const { questions: upstreamQuestions } = parseQuestionsPage(page.data)
 
   const answerByText = new Map(
     submissionData.map((s) => [
@@ -117,35 +189,32 @@ const getTestResults = async (
     email: "",
     newsletter: false,
     gender: gender.toLowerCase(),
+    reportChoice: "type",
   }
 
-  const xsrfCookie = session.cookie("XSRF-TOKEN")
-  const headers: Record<string, string> = {
-    "x-requested-with": "XMLHttpRequest",
-    referer: `${BASE_URL}/free-personality-test`,
-    origin: BASE_URL,
-  }
-  if (csrfToken) headers["x-csrf-token"] = csrfToken
-  if (xsrfCookie) {
-    headers["x-xsrf-token"] = decodeURIComponent(xsrfCookie)
+  const result = await enqueueSubmit(() => submitViaBrowser(payload))
+  if (result.status >= 400 || !result.session?.user) {
+    throw new HttpError(
+      502,
+      `Upstream submission failed with status ${result.status}`
+    )
   }
 
-  await session.post(routes["api.test-results"], payload, headers)
-
-  const sess = await getSession(session)
-  const traitsData = await getTraits(session, headers)
+  const user = result.session.user
+  const traitsData = result.traits as TraitsResponse | null
 
   return {
-    avatarAlt: sess.user.avatarAlt,
-    avatarSrc: sess.user.avatar,
-    avatarSrcStatic: sess.user.avatarFull,
-    personality: sess.user.personality,
-    variant: sess.user.variant,
-    niceName: sess.user.localized.niceType,
-    profileUrl: sess.user.localized.profileUrl,
-    traits: traitsData.traits,
-    role: sess.user.role,
-    strategy: sess.user.strategy,
+    avatarAlt: user.avatarAlt ?? user.localized?.avatarAlt ?? "",
+    avatarSrc: user.avatar ?? "",
+    avatarSrcStatic: user.avatarFull ?? user.avatar ?? "",
+    personality: user.personality ?? "",
+    variant: user.variant ?? "",
+    niceName: user.localized?.niceType ?? "",
+    profileUrl: user.localized?.profileUrl ?? user.profileUrl ?? "",
+    traits: traitsData?.traits ?? [],
+    role: user.role ?? "",
+    strategy: user.strategy ?? "",
+    scores: user.scores ?? undefined,
   }
 }
 
