@@ -94,8 +94,16 @@ const submitViaBrowser = async (
       process.env.CHROMIUM_PATH || "/usr/bin/chromium-browser",
     headless: true,
     proxy: proxy ? { server: proxy } : undefined,
+    env: {
+      ...process.env,
+      HOME: "/tmp",
+      XDG_CONFIG_HOME: "/tmp/.config",
+      XDG_CACHE_HOME: "/tmp/.cache",
+    },
     args: [
       "--no-sandbox",
+      "--disable-crashpad",
+      "--disable-breakpad",
       "--disable-dev-shm-usage",
       "--disable-gpu",
       "--no-first-run",
